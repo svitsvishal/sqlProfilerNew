@@ -1,0 +1,167 @@
+﻿@{
+    ViewData["Title"] = "Live SQL Profiler";
+}
+
+<style>
+    .conn-panel { background: #fff; padding: 15px; border: 1px solid #ddd; margin-bottom: 15px; border-radius: 4px; }
+    .form-row { display: inline-block; margin-right: 15px; margin-bottom: 10px; vertical-align: top; }
+    .form-row label { display: block; font-size: 12px; font-weight: bold; margin-bottom: 4px; color: #333; }
+    .form-row input, .form-row select { padding: 6px; width: 190px; border: 1px solid #ccc; border-radius: 3px; }
+    .toolbar { margin-bottom: 15px; }
+    .btn { padding: 8px 14px; margin-right: 6px; cursor: pointer; font-weight: bold; }
+    .status { margin-left: 10px; font-weight: bold; }
+    .error { color: #d93025; font-size: 13px; margin-top: 8px; display: block; }
+    table.profiler-table { width: 100%; border-collapse: collapse; background: #fff; }
+    table.profiler-table th, table.profiler-table td { border: 1px solid #ddd; padding: 8px; text-align: left; font-size: 13px; }
+    table.profiler-table th { background: #0078d4; color: white; }
+    .sql-col { font-family: Consolas, monospace; max-width: 600px; word-break: break-all; }
+</style>
+
+<h2>Live SQL Profiler</h2>
+
+<div class="conn-panel">
+    <div class="form-row">
+        <label>Server Name</label>
+        <input type="text" id="txtServer" value="localhost" placeholder="e.g. .\SQLEXPRESS" />
+    </div>
+    <div class="form-row">
+        <label>Database (optional filter)</label>
+        <input type="text" id="txtDatabase" placeholder="All databases" />
+    </div>
+    <div class="form-row">
+        <label>Authentication Type</label>
+        <select id="ddlAuthType" onchange="toggleCredentials()">
+            <option value="Windows">Windows Authentication</option>
+            <option value="SQL">SQL Server Authentication</option>
+        </select>
+    </div>
+    <div class="form-row">
+        <label>Username</label>
+        <input type="text" id="txtUsername" placeholder="sa" disabled />
+    </div>
+    <div class="form-row">
+        <label>Password</label>
+        <input type="password" id="txtPassword" disabled />
+    </div>
+    <span id="lblError" class="error"></span>
+</div>
+
+<div class="toolbar">
+    <button id="btnStart" class="btn" onclick="startProfiler()">Start Profiler</button>
+    <button id="btnStop" class="btn" onclick="stopProfiler()" disabled>Stop Profiler</button>
+    <button id="btnClear" class="btn" onclick="clearEvents()">Clear</button>
+    <span id="lblStatus" class="status" style="color: red;">Status: Stopped</span>
+</div>
+
+<table class="profiler-table">
+    <thead>
+        <tr>
+            <th>Time</th>
+            <th>Event</th>
+            <th>Database</th>
+            <th>Duration (ms)</th>
+            <th>SQL Query / Statement</th>
+        </tr>
+    </thead>
+    <tbody id="eventsBody">
+        <tr><td colspan="5">No SQL events captured yet.</td></tr>
+    </tbody>
+</table>
+
+<script>
+    let pollTimer = null;
+
+    function toggleCredentials(isRunning = false) {
+        const isSql = document.getElementById('ddlAuthType').value === 'SQL';
+        document.getElementById('txtUsername').disabled = !isSql || isRunning;
+        document.getElementById('txtPassword').disabled = !isSql || isRunning;
+    }
+
+    function updateUiState(isRunning) {
+        const status = document.getElementById('lblStatus');
+        status.textContent = isRunning ? 'Status: Running...' : 'Status: Stopped';
+        status.style.color = isRunning ? 'green' : 'red';
+
+        document.getElementById('btnStart').disabled = isRunning;
+        document.getElementById('btnStop').disabled = !isRunning;
+        document.getElementById('txtServer').disabled = isRunning;
+        document.getElementById('txtDatabase').disabled = isRunning;
+        document.getElementById('ddlAuthType').disabled = isRunning;
+        toggleCredentials(isRunning);
+
+        if (isRunning && !pollTimer) {
+            pollTimer = setInterval(loadEvents, 2000);
+        } else if (!isRunning && pollTimer) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+        }
+    }
+
+    async function startProfiler() {
+        document.getElementById('lblError').textContent = '';
+
+        const payload = {
+            server: document.getElementById('txtServer').value.trim(),
+            database: document.getElementById('txtDatabase').value.trim(),
+            authType: document.getElementById('ddlAuthType').value,
+            username: document.getElementById('txtUsername').value.trim(),
+            password: document.getElementById('txtPassword').value
+        };
+
+        const res = await fetch('/Profiler/Start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+
+        const data = await res.json();
+        if (!res.ok) {
+            document.getElementById('lblError').textContent = data.error || 'Failed to start.';
+            return;
+        }
+
+        updateUiState(true);
+        loadEvents();
+    }
+
+    async function stopProfiler() {
+        await fetch('/Profiler/Stop', { method: 'POST' });
+        updateUiState(false);
+    }
+
+    async function clearEvents() {
+        await fetch('/Profiler/Clear', { method: 'POST' });
+        loadEvents();
+    }
+
+    async function loadEvents() {
+        const res = await fetch('/Profiler/GetEvents');
+        const data = await res.json();
+        updateUiState(data.isRunning);
+
+        const tbody = document.getElementById('eventsBody');
+        if (!data.events || data.events.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="5">No SQL events captured yet.</td></tr>';
+            return;
+        }
+
+        tbody.innerHTML = data.events.map(e => `
+            <tr>
+                <td>${new Date(e.time).toLocaleTimeString()}</td>
+                <td>${escapeHtml(e.eventName)}</td>
+                <td>${escapeHtml(e.database)}</td>
+                <td>${e.durationMs.toFixed(2)}</td>
+                <td class="sql-col">${escapeHtml(e.sqlText)}</td>
+            </tr>
+        `).join('');
+    }
+
+    function escapeHtml(str) {
+        return (str || '').replace(/[&<>"']/g, m => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        })[m]);
+    }
+
+    // Sync UI on initial page load
+    loadEvents();
+</script>
